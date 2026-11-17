@@ -70,8 +70,7 @@ class HonDevice(CoordinatorEntity):
     def set_storage_data(self, key: str, value):
         hass_config_path = self._hass.config.path()
         storage_path = os.path.join(hass_config_path, ".storage", DOMAIN)
-        if not os.path.isdir(storage_path):
-            os.mkdir(storage_path)
+        os.makedirs(storage_path, exist_ok=True)
         data_path = os.path.join(storage_path, f"{self._mac}_{key}.json")
         tmp_path = data_path + ".tmp"
         with open(tmp_path, 'w', encoding='utf-8') as f:

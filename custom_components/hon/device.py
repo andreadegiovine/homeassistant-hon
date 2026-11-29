@@ -2,6 +2,8 @@ import logging
 from copy import deepcopy
 import os
 import json
+import math
+from datetime import timedelta
 
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.components.notify import (
@@ -21,9 +23,10 @@ from .const import (
     CONF_SETTINGS,
     CONF_CURRENT_PROGRAM,
     CONF_PROGRAMS_SETTINGS,
-    CONF_GLOBAL_SETTINGS
+    CONF_GLOBAL_SETTINGS,
+    CONF_DELAY_TARGET
 )
-from .utils import to_int
+from .utils import to_int, get_datetime, minutes_until
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -50,7 +53,7 @@ class HonDevice(CoordinatorEntity):
         self._mac_address   = appliance["macAddress"]
 
         self._attributes = {}
-        self._delay_time = None
+        self._scheduled_start = None
         self._manually_detergent_notify = False
         self._manually_softener_notify = False
         self._low_detergent_notify = False
@@ -413,6 +416,44 @@ class HonDevice(CoordinatorEntity):
         if data:
             await self.update_data(data)
 
+    @property
+    def delay_target(self):
+        """Requested start time "HH:MM" (persisted, survives restarts)."""
+        return self.get_config_data(CONF_DELAY_TARGET) or None
+
+    def set_delay_target(self, value):
+        self.set_stored_data(CONF_DELAY_TARGET, value)
+
+    @property
+    def delay_enabled(self):
+        return (to_int((self.get_setting("delayTime") or {}).get("value"), 0) or 0) > 0
+
+    def compute_delay(self, now=None):
+        """delayTime (minutes) so that the cycle starts at delay_target.
+
+        The appliance accepts only multiples of its step (usually 30 min): the value
+        is rounded UP, so the cycle never starts before the requested time.
+        """
+        if not self.delay_target:
+            return 0
+        try:
+            minutes = minutes_until(self.delay_target, now)
+        except (TypeError, ValueError):
+            _LOGGER.warning("Invalid scheduled start time %s", self.delay_target)
+            return 0
+        options = sorted(v for v in (to_int(o) for o in (self.get_setting("delayTime") or {}).get("options", [])) if v is not None)
+        step = 30
+        if len(options) >= 2 and options[1] - options[0] > 0:
+            step = options[1] - options[0]
+        delay = math.ceil(minutes / step) * step
+        if options and delay > options[-1]:
+            _LOGGER.warning("Scheduled start %s is too far (%s min), using the maximum delay %s min", self.delay_target, delay, options[-1])
+            delay = options[-1]
+        return delay
+
+    def set_delay_enabled(self, enabled):
+        self.set_current_program_param("delayTime", str(self.compute_delay()) if enabled else "0")
+
     async def send_start(self):
         if (not self.current_program_name) or (not self.current_program_settings):
             return
@@ -443,7 +484,19 @@ class HonDevice(CoordinatorEntity):
         if not self._manually_softener_notify and "autoSoftenerStatus" in params and int(params["autoSoftenerStatus"]) != 1:
             self._manually_softener_notify = True
 
+        delay = 0
+        if "delayTime" in params:
+            # Computed now, at the moment of the start, not when the switch was turned on
+            delay = self.compute_delay() if self.delay_enabled else 0
+            params["delayTime"] = str(delay)
+
         result = await self._hon.send_command(self, "startProgram", params, self.current_program_name)
+        if result:
+            self._scheduled_start = None
+            if delay > 0:
+                self._scheduled_start = get_datetime().replace(second=0, microsecond=0) + timedelta(minutes=delay)
+                # One-shot: the next cycle does not inherit the delay
+                self.set_current_program_param("delayTime", "0")
         # if result:
         #     new_mode = "2"
         #     if int(self.current_program_settings["delayTime"]) > 0:

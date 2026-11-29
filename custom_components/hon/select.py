@@ -62,10 +62,13 @@ class HonDelaySelect(HonBaseSelect):
     def current_option(self) -> str | None:
         if not self.available:
             return None
-        return self._device._delay_time
+        return self._device.delay_target
 
     async def async_select_option(self, option: str) -> None:
-        self._device._delay_time = option
+        self._device.set_delay_target(option)
+        # Keep the shown delay coherent if the scheduled start is already on
+        if self._device.delay_enabled:
+            self._device.set_delay_enabled(True)
         self.coordinator.async_update_listeners()
 
     def coordinator_update(self):

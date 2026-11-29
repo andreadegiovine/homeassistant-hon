@@ -120,11 +120,19 @@ class HonDevice(HonBaseBinarySensor):
 
             remaining = to_int(self._device.get_data("remainingTimeMM"))
             if remaining is not None:
-                delay = to_int(self._device.get_data("delayTime"), 0)
+                now = get_datetime().replace(second=0, microsecond=0)
                 remaining_text = None
                 end_time = None
+                # The delay counts only while the cycle is waiting to start (mode 4/5):
+                # once running, remainingTimeMM is already the time to the end.
+                start = now
+                if self._device.get_data("machMode") in ["4", "5"]:
+                    start = self._device._scheduled_start
+                    if start is None or start < now:
+                        start = now + timedelta(minutes=to_int(self._device.get_data("delayTime"), 0) or 0)
+                    attributes["start_time"] = start.strftime("%H:%M")
                 if remaining > 0:
-                    end_time = (get_datetime().replace(second=0, microsecond=0) + timedelta(minutes=delay + remaining)).strftime("%H:%M")
+                    end_time = (start + timedelta(minutes=remaining)).strftime("%H:%M")
                     if remaining // 60 > 0:
                         remaining_text = f"{remaining // 60}:{remaining % 60:02d}"
                     else:

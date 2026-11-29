@@ -2,7 +2,6 @@ import logging
 from copy import deepcopy
 import os
 import json
-import math
 from datetime import timedelta
 
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -292,30 +291,56 @@ class HonDevice(CoordinatorEntity):
             return string
         return translated or string
 
+    @staticmethod
+    def _parse_value(value):
+        """int for numeric values (as before), raw string otherwise (some enums are not numeric)."""
+        parsed = to_int(value)
+        return parsed if parsed is not None else value
+
     def get_param_config(self, param, configs, stored_configs = None):
         result = {}
         default_value = None
         if stored_configs:
-            default_value = int(stored_configs["value"])
+            default_value = self._parse_value(stored_configs["value"])
         elif "defaultValue" in configs:
-            default_value = int(configs["defaultValue"])
-        if configs["typology"].strip() == "range" and ("maximumValue" in configs):
-            if int(configs["minimumValue"]) == 0 and (int(configs["maximumValue"]) == 1 or int(configs["maximumValue"]) == int(configs["incrementValue"])):
-                result = {"type": "switch", "value": default_value}
+            default_value = self._parse_value(configs["defaultValue"])
+        typology = str(configs.get("typology", "")).strip()
+        if typology == "range" and ("maximumValue" in configs):
+            minimum = to_int(configs.get("minimumValue"), 0)
+            maximum = to_int(configs.get("maximumValue"), minimum)
+            increment = to_int(configs.get("incrementValue"), 1) or 1
+            # Only the values the server accepts: min, min+inc, ... never above max
+            options = list(range(minimum, maximum + 1, increment))
+            if minimum == 0 and len(options) == 2:
+                # Two values (0 and "on"): the "on" value is not necessarily 1
+                result = {"type": "switch", "value": default_value, "on": options[1], "off": options[0]}
             else:
-                options = list(range(int(configs["minimumValue"]), (int(configs["maximumValue"])+int(configs["incrementValue"])), int(configs["incrementValue"])))
                 result = {"type": "select", "value": default_value, "options": list(map(str, options))}
-        elif configs["typology"].strip() == "enum":
-            result = {"type": "select", "value": default_value, "options": list(map(str, configs["enumValues"]))}
+        elif typology == "enum":
+            result = {"type": "select", "value": default_value, "options": list(map(str, configs.get("enumValues", [])))}
         elif "mandatory" in configs and "fixedValue" in configs:
             result = {"value": int(configs["fixedValue"])}
         if param == "delayTime":
             result["value"] = 0
         return result
 
+    @staticmethod
+    def _storage_outdated(programs):
+        """Cache without accepted values for delay / switches (older version)."""
+        for program in programs.values():
+            for name, param in program.get("params", {}).items():
+                if name == "delayTime" and "options" not in param:
+                    return True
+                if param.get("type") == "switch" and "on" not in param:
+                    return True
+        return False
+
     async def get_programs(self):
         programs = self.get_storage_data(CONF_PROGRAMS)
         settings = self.get_storage_data(CONF_SETTINGS)
+        if programs and settings and self._storage_outdated(programs):
+            _LOGGER.info("Programs cache of %s created by an older version, reloading", self._mac)
+            programs = None
         if not programs or not settings:
             commands = await self._hon.get_programs(self._appliance)
             if "startProgram" not in commands:
@@ -333,7 +358,8 @@ class HonDevice(CoordinatorEntity):
                     if (param in ["delayTime", "lang", "waterHard"]):
                         if param not in settings:
                             settings[param] = self.get_param_config(param, configs)
-                        program_params[param] = {}
+                        # Values accepted by THIS program (they can differ between programs)
+                        program_params[param] = {"options": self.get_param_config(param, configs).get("options", [])}
                         continue
                     program_params[param] = self.get_param_config(param, configs)
                 description = await self.get_translation(program_attr["description"])
@@ -441,15 +467,24 @@ class HonDevice(CoordinatorEntity):
         except (TypeError, ValueError):
             _LOGGER.warning("Invalid scheduled start time %s", self.delay_target)
             return 0
-        options = sorted(v for v in (to_int(o) for o in (self.get_setting("delayTime") or {}).get("options", [])) if v is not None)
-        step = 30
-        if len(options) >= 2 and options[1] - options[0] > 0:
-            step = options[1] - options[0]
-        delay = math.ceil(minutes / step) * step
-        if options and delay > options[-1]:
-            _LOGGER.warning("Scheduled start %s is too far (%s min), using the maximum delay %s min", self.delay_target, delay, options[-1])
-            delay = options[-1]
-        return delay
+        allowed = self.delay_options
+        if not allowed:
+            _LOGGER.warning("No accepted delay values for program %s, starting without delay", self.current_program_name)
+            return 0
+        # Smallest accepted value that is not before the requested time
+        for value in allowed:
+            if value > 0 and value >= minutes:
+                return value
+        _LOGGER.warning("Scheduled start %s is too far (%s min), using the maximum delay %s min", self.delay_target, minutes, allowed[-1])
+        return allowed[-1]
+
+    @property
+    def delay_options(self):
+        """Delay values (minutes) accepted by the current program, sorted."""
+        options = (self.get_program_params(self.current_program_name) or {}).get("delayTime", {}).get("options")
+        if not options:
+            options = (self.get_setting("delayTime") or {}).get("options", [])
+        return sorted({v for v in (to_int(o) for o in options) if v is not None})
 
     def set_delay_enabled(self, enabled):
         self.set_current_program_param("delayTime", str(self.compute_delay()) if enabled else "0")

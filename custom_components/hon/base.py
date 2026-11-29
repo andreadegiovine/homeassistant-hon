@@ -140,21 +140,30 @@ class HonBaseSensor(HonBaseEntity):
 
 
 class HonBaseSwitch(HonBaseSensor, SwitchEntity):
+    """On/off parameter: sends the exact values accepted by the server ("on" is not always 1)."""
+
+    def _param(self):
+        return self._device.get_current_program_param(self.entity_description.key) or {}
+
+    def _param_is_on(self):
+        param = self._param()
+        try:
+            return int(param.get("value")) == int(param.get("on", 1))
+        except (TypeError, ValueError):
+            return False
+
     @property
     def is_on(self):
-        return self.available and self._device.get_current_program_param(self.entity_description.key)["value"] == 1
+        return self.available and self._param_is_on()
 
     async def async_turn_on(self, **kwargs: Any):
-        self._device.set_current_program_param(self.entity_description.key, 1)
+        self._device.set_current_program_param(self.entity_description.key, self._param().get("on", 1))
 
     async def async_turn_off(self, **kwargs: Any):
-        self._device.set_current_program_param(self.entity_description.key, 0)
+        self._device.set_current_program_param(self.entity_description.key, self._param().get("off", 0))
 
     def coordinator_update(self):
-        if not self.available:
-            self._attr_is_on = False
-        else:
-            self._attr_is_on = self._device.get_current_program_param(self.entity_description.key)["value"] == 1
+        self._attr_is_on = self.available and self._param_is_on()
 
 
 class HonBaseSelect(HonBaseSensor, SelectEntity):

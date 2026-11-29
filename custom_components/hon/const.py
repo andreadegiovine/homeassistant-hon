@@ -17,6 +17,7 @@ CONF_PROGRAMS = "programs"
 CONF_SETTINGS = "settings"
 
 CONF_CURRENT_PROGRAM = "current_program"
+CONF_DELAY_TARGET = "delay_target"
 CONF_PROGRAMS_SETTINGS = "programs_settings"
 CONF_GLOBAL_SETTINGS = "global_settings"
 

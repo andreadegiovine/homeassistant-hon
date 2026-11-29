@@ -1,6 +1,4 @@
 import logging
-import math
-from datetime import timedelta
 from typing import Any
 
 from homeassistant.helpers.entity import EntityCategory
@@ -8,7 +6,6 @@ from homeassistant.components.switch import SwitchEntityDescription
 
 from .const import DOMAIN, SENSORS_DEFAULT
 from .base import HonBaseSwitch
-from .utils import get_datetime
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -48,40 +45,18 @@ async def async_setup_entry(hass, entry, async_add_entities) -> None:
 class HonDelaySwitch(HonBaseSwitch):
     @property
     def available(self) -> bool:
-        return self._device.get_current_program_param("delayTime") != None and "type" in self._device.get_current_program_param("delayTime") and self._device.is_available and (not self._device.is_running) and self._device._delay_time
+        param = self._device.get_current_program_param("delayTime")
+        return bool(param) and "type" in param and self._device.is_available and (not self._device.is_running) and bool(self._device.delay_target) and self._device.delay_allowed
 
     @property
     def is_on(self) -> bool | None:
-        return self.available and int(self._device.get_current_program_param("delayTime")["value"]) > 0
-
-    def set_delay(self):
-        now = get_datetime()
-        now2 = get_datetime()
-
-        delay_hour = int(self._device._delay_time.split(":")[0])
-        delay_minute = int(self._device._delay_time.split(":")[1])
-
-        if int(now2.strftime("%H")) > delay_hour-1:
-            now = now2 + timedelta(days=1)
-
-        delay = int((now.replace(hour=delay_hour, minute=delay_minute, second=00) - now2).total_seconds() / 60)
-        delay = math.floor(delay / 30) * 30
-
-        if int(self._device.get_current_program_param("delayTime")["value"]) != int(delay):
-            self._device.set_current_program_param("delayTime", str(delay))
+        return self.available and self._device.delay_enabled
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        self.set_delay()
+        self._device.set_delay_enabled(True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        self._device.set_current_program_param("delayTime", "0")
+        self._device.set_delay_enabled(False)
 
     def coordinator_update(self):
-        if not self.available:
-            self._attr_is_on = False
-        elif self._device.get_setting("delayTime"):
-            self._attr_is_on = int(self._device.get_current_program_param("delayTime")["value"]) > 0
-            if self._attr_is_on:
-                self.set_delay()
-        else:
-            self._attr_is_on = False
+        self._attr_is_on = self.available and self._device.delay_enabled

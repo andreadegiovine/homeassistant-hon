@@ -56,16 +56,19 @@ async def async_setup_entry(hass, entry , async_add_entities) -> None:
 class HonDelaySelect(HonBaseSelect):
     @property
     def available(self) -> bool:
-        return self._device.get_current_program_param("delayTime") != None and "type" in self._device.get_current_program_param("delayTime") and self._device.is_on and (not self._device.is_running)
+        return self._device.get_current_program_param("delayTime") != None and "type" in self._device.get_current_program_param("delayTime") and self._device.is_on and (not self._device.is_running) and self._device.delay_allowed
 
     @property
     def current_option(self) -> str | None:
         if not self.available:
             return None
-        return self._device._delay_time
+        return self._device.delay_target
 
     async def async_select_option(self, option: str) -> None:
-        self._device._delay_time = option
+        self._device.set_delay_target(option)
+        # Keep the shown delay coherent if the scheduled start is already on
+        if self._device.delay_enabled:
+            self._device.set_delay_enabled(True)
         self.coordinator.async_update_listeners()
 
     def coordinator_update(self):

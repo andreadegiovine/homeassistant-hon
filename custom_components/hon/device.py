@@ -2,6 +2,7 @@ import logging
 from copy import deepcopy
 import os
 import json
+from datetime import timedelta
 
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.components.notify import (
@@ -21,11 +22,15 @@ from .const import (
     CONF_SETTINGS,
     CONF_CURRENT_PROGRAM,
     CONF_PROGRAMS_SETTINGS,
-    CONF_GLOBAL_SETTINGS
+    CONF_GLOBAL_SETTINGS,
+    CONF_DELAY_TARGET
 )
-from .utils import to_int
+from .utils import to_int, get_datetime, minutes_until
 
 _LOGGER = logging.getLogger(__name__)
+
+# Parameters set automatically by the integration, without an entity
+AUTO_PARAMS = ["delayStatus"]
 
 class HonDevice(CoordinatorEntity):
     def __init__(self, entry, hon, coordinator, appliance, translations) -> None:
@@ -50,7 +55,7 @@ class HonDevice(CoordinatorEntity):
         self._mac_address   = appliance["macAddress"]
 
         self._attributes = {}
-        self._delay_time = None
+        self._scheduled_start = None
         self._manually_detergent_notify = False
         self._manually_softener_notify = False
         self._low_detergent_notify = False
@@ -70,8 +75,7 @@ class HonDevice(CoordinatorEntity):
     def set_storage_data(self, key: str, value):
         hass_config_path = self._hass.config.path()
         storage_path = os.path.join(hass_config_path, ".storage", DOMAIN)
-        if not os.path.isdir(storage_path):
-            os.mkdir(storage_path)
+        os.makedirs(storage_path, exist_ok=True)
         data_path = os.path.join(storage_path, f"{self._mac}_{key}.json")
         tmp_path = data_path + ".tmp"
         with open(tmp_path, 'w', encoding='utf-8') as f:
@@ -244,6 +248,8 @@ class HonDevice(CoordinatorEntity):
             program_options = self.all_params[program_name]
             for option_name in program_options:
                 option = program_options[option_name]
+                if option_name in AUTO_PARAMS:
+                    continue
                 if option.get("type") in sensors and option_name not in sensors[option["type"]]:
                     sensors[option["type"]].append(option_name)
         for setting in self.settings:
@@ -290,30 +296,62 @@ class HonDevice(CoordinatorEntity):
             return string
         return translated or string
 
+    @staticmethod
+    def _parse_value(value):
+        """int for numeric values (as before), raw string otherwise (some enums are not numeric)."""
+        parsed = to_int(value)
+        return parsed if parsed is not None else value
+
     def get_param_config(self, param, configs, stored_configs = None):
         result = {}
         default_value = None
         if stored_configs:
-            default_value = int(stored_configs["value"])
+            default_value = self._parse_value(stored_configs["value"])
         elif "defaultValue" in configs:
-            default_value = int(configs["defaultValue"])
-        if configs["typology"].strip() == "range" and ("maximumValue" in configs):
-            if int(configs["minimumValue"]) == 0 and (int(configs["maximumValue"]) == 1 or int(configs["maximumValue"]) == int(configs["incrementValue"])):
-                result = {"type": "switch", "value": default_value}
+            default_value = self._parse_value(configs["defaultValue"])
+        typology = str(configs.get("typology", "")).strip()
+        if typology == "range" and ("maximumValue" in configs):
+            minimum = to_int(configs.get("minimumValue"), 0)
+            maximum = to_int(configs.get("maximumValue"), minimum)
+            increment = to_int(configs.get("incrementValue"), 1) or 1
+            # Only the values the server accepts: min, min+inc, ... never above max
+            options = list(range(minimum, maximum + 1, increment))
+            if minimum == 0 and len(options) == 2:
+                # Two values (0 and "on"): the "on" value is not necessarily 1
+                result = {"type": "switch", "value": default_value, "on": options[1], "off": options[0]}
             else:
-                options = list(range(int(configs["minimumValue"]), (int(configs["maximumValue"])+int(configs["incrementValue"])), int(configs["incrementValue"])))
                 result = {"type": "select", "value": default_value, "options": list(map(str, options))}
-        elif configs["typology"].strip() == "enum":
-            result = {"type": "select", "value": default_value, "options": list(map(str, configs["enumValues"]))}
-        elif "mandatory" in configs and "fixedValue" in configs:
-            result = {"value": int(configs["fixedValue"])}
+        elif typology == "enum":
+            result = {"type": "select", "value": default_value, "options": list(map(str, configs.get("enumValues", [])))}
+        elif "fixedValue" in configs and (typology == "fixed" or "mandatory" in configs):
+            result = {"value": self._parse_value(configs["fixedValue"])}
         if param == "delayTime":
             result["value"] = 0
         return result
 
+    @staticmethod
+    def _storage_outdated(programs, settings=None):
+        """Cache without accepted values for delay / switches (older version)."""
+        delay_setting = (settings or {}).get("delayTime")
+        if delay_setting is not None and "type" not in delay_setting and any(
+            any(to_int(v, 0) > 0 for v in p.get("params", {}).get("delayTime", {}).get("options", []))
+            for p in programs.values()
+        ):
+            return True
+        for program in programs.values():
+            for name, param in program.get("params", {}).items():
+                if name == "delayTime" and "options" not in param:
+                    return True
+                if param.get("type") == "switch" and "on" not in param:
+                    return True
+        return False
+
     async def get_programs(self):
         programs = self.get_storage_data(CONF_PROGRAMS)
         settings = self.get_storage_data(CONF_SETTINGS)
+        if programs and settings and self._storage_outdated(programs, settings):
+            _LOGGER.info("Programs cache of %s created by an older version, reloading", self._mac)
+            programs = None
         if not programs or not settings:
             commands = await self._hon.get_programs(self._appliance)
             if "startProgram" not in commands:
@@ -329,9 +367,19 @@ class HonDevice(CoordinatorEntity):
                 for param in program_attr["parameters"]:
                     configs = program_attr["parameters"][param]
                     if (param in ["delayTime", "lang", "waterHard"]):
-                        if param not in settings:
-                            settings[param] = self.get_param_config(param, configs)
-                        program_params[param] = {}
+                        config = self.get_param_config(param, configs)
+                        # Global entity built from the first program that really allows a choice
+                        # (some programs, e.g. rinse/spin, have delayTime fixed to 0)
+                        if param not in settings or ("type" not in settings[param] and "type" in config):
+                            settings[param] = config
+                        # Values accepted by THIS program (fixed -> only the fixed value)
+                        if "options" in config:
+                            accepted = config["options"]
+                        elif "fixedValue" in configs:
+                            accepted = [str(configs["fixedValue"])]
+                        else:
+                            accepted = []
+                        program_params[param] = {"options": accepted}
                         continue
                     program_params[param] = self.get_param_config(param, configs)
                 description = await self.get_translation(program_attr["description"])
@@ -414,6 +462,61 @@ class HonDevice(CoordinatorEntity):
         if data:
             await self.update_data(data)
 
+    @property
+    def delay_target(self):
+        """Requested start time "HH:MM" (persisted, survives restarts)."""
+        return self.get_config_data(CONF_DELAY_TARGET) or None
+
+    def set_delay_target(self, value):
+        self.set_stored_data(CONF_DELAY_TARGET, value)
+
+    @property
+    def delay_enabled(self):
+        return (to_int((self.get_setting("delayTime") or {}).get("value"), 0) or 0) > 0
+
+    def compute_delay(self, now=None):
+        """delayTime (minutes) so that the cycle starts at delay_target.
+
+        The appliance accepts only multiples of its step (usually 30 min): the value
+        is rounded UP, so the cycle never starts before the requested time.
+        """
+        if not self.delay_target:
+            return 0
+        try:
+            minutes = minutes_until(self.delay_target, now)
+        except (TypeError, ValueError):
+            _LOGGER.warning("Invalid scheduled start time %s", self.delay_target)
+            return 0
+        allowed = self.delay_options
+        if not allowed:
+            _LOGGER.warning("No accepted delay values for program %s, starting without delay", self.current_program_name)
+            return 0
+        # Smallest accepted value that is not before the requested time
+        for value in allowed:
+            if value > 0 and value >= minutes:
+                return value
+        _LOGGER.warning("Scheduled start %s is too far (%s min), using the maximum delay %s min", self.delay_target, minutes, allowed[-1])
+        return allowed[-1]
+
+    @property
+    def delay_options(self):
+        """Delay values (minutes) accepted by the current program, sorted."""
+        program_delay = (self.get_program_params(self.current_program_name) or {}).get("delayTime")
+        if program_delay is None:
+            return []
+        options = program_delay.get("options")
+        if options is None:
+            options = (self.get_setting("delayTime") or {}).get("options", [])
+        return sorted({v for v in (to_int(o) for o in options) if v is not None})
+
+    @property
+    def delay_allowed(self):
+        """The current program accepts a delay > 0 (rinse, spin... accept only 0)."""
+        return any(v > 0 for v in self.delay_options)
+
+    def set_delay_enabled(self, enabled):
+        self.set_current_program_param("delayTime", str(self.compute_delay()) if enabled else "0")
+
     async def send_start(self):
         if (not self.current_program_name) or (not self.current_program_settings):
             return
@@ -444,7 +547,22 @@ class HonDevice(CoordinatorEntity):
         if not self._manually_softener_notify and "autoSoftenerStatus" in params and int(params["autoSoftenerStatus"]) != 1:
             self._manually_softener_notify = True
 
+        delay = 0
+        if "delayTime" in params:
+            # Scheduled start switch OFF -> delay 0, the cycle starts immediately
+            # (the chosen time is ignored). ON -> delay computed now, at the start.
+            delay = self.compute_delay() if (self.delay_enabled and self.delay_allowed) else 0
+            params["delayTime"] = str(delay)
+            # Haier models: the official app sends delayStatus=1 together with the delay
+            delay_status = (self.current_program_params or {}).get("delayStatus") or {}
+            if delay_status.get("type") == "switch":
+                params["delayStatus"] = str(delay_status.get("on", 1) if delay > 0 else delay_status.get("off", 0))
+
         result = await self._hon.send_command(self, "startProgram", params, self.current_program_name)
+        if result:
+            self._scheduled_start = None
+            if delay > 0:
+                self._scheduled_start = get_datetime().replace(second=0, microsecond=0) + timedelta(minutes=delay)
         # if result:
         #     new_mode = "2"
         #     if int(self.current_program_settings["delayTime"]) > 0:
